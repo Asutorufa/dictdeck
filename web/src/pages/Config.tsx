@@ -65,6 +65,16 @@ type McpToken = {
   revoked_at: number | null;
 };
 
+type McpOauthGrant = {
+  id: string;
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  scopes: string[];
+  created_at: number;
+  last_used_at: number | null;
+};
+
 type CreatedMcpToken = McpToken & {
   token: string;
 };
@@ -128,6 +138,8 @@ export default function Config() {
   const [providersLoading, setProvidersLoading] = useState(false);
   const [configurations, setConfigurations] = useState<Configuration[]>([]);
   const [mcpTokens, setMcpTokens] = useState<McpToken[]>([]);
+  const [oauthGrants, setOauthGrants] = useState<McpOauthGrant[]>([]);
+  const [revokeGrantId, setRevokeGrantId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("llm");
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [revokeTokenId, setRevokeTokenId] = useState<string | null>(null);
@@ -217,6 +229,21 @@ export default function Config() {
     }
   };
 
+  const fetchOauthGrants = async () => {
+    try {
+      const res = await authorizedRequest("/mcp/oauth/grants/list", {
+        method: "POST",
+      });
+      if (!res.ok) {
+        if (res.status === 401) setLocation(ROUTE_LOGIN);
+        return;
+      }
+      setOauthGrants((await res.json()) as McpOauthGrant[]);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
   const ensureOk = async (res: Response, action: string) => {
     if (!res.ok) {
       throw new Error(`${action} failed (${res.status}): ${await res.text()}`);
@@ -227,6 +254,7 @@ export default function Config() {
     fetchProviders();
     fetchConfigurations();
     fetchMcpTokens();
+    fetchOauthGrants();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -352,6 +380,28 @@ export default function Config() {
       });
     } finally {
       setRevokeTokenId(null);
+    }
+  };
+
+  const handleRevokeOauthGrant = async () => {
+    if (!revokeGrantId) return;
+    try {
+      const res = await authorizedRequest("/mcp/oauth/grants/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: revokeGrantId }),
+      });
+      await ensureOk(res, "Revoke app access");
+      addToast({ title: "App access revoked", color: "success" });
+      await fetchOauthGrants();
+    } catch (err) {
+      addToast({
+        title: "Failed to revoke app access",
+        description: err instanceof Error ? err.message : String(err),
+        color: "danger",
+      });
+    } finally {
+      setRevokeGrantId(null);
     }
   };
 
@@ -754,6 +804,18 @@ export default function Config() {
         onConfirm={handleRevokeMcpToken}
       />
 
+      <ConfirmModal
+        title="Revoke access for this app?"
+        open={!!revokeGrantId}
+        color="danger"
+        confirmLabel="Revoke"
+        cancelLabel="Cancel"
+        onChange={(open) => {
+          if (!open) setRevokeGrantId(null);
+        }}
+        onConfirm={handleRevokeOauthGrant}
+      />
+
       <PageHeader
         title="Settings"
         subtitle="Shape how DictDeck connects to models and your workspace."
@@ -1116,6 +1178,49 @@ export default function Config() {
                             variant="soft"
                             disabled={!!token.revoked_at}
                             onClick={() => setRevokeTokenId(token.id)}
+                          >
+                            Revoke
+                          </Button>
+                        </div>
+                      ))
+                    )}
+                  </Flex>
+
+                  <Text as="div" size="2" weight="bold" mt="5">
+                    Authorized apps
+                  </Text>
+                  <Text as="div" size="1" color="gray" mt="1">
+                    Apps connected by signing in through OAuth. Add{" "}
+                    <code>{window.location.origin}/mcp</code> to an MCP client
+                    to connect it.
+                  </Text>
+                  <Flex direction="column" gap="3" mt="3">
+                    {oauthGrants.length === 0 ? (
+                      <div className="app-settings-empty-row">
+                        <KeyRound size={17} />
+                        <span>No apps have been authorized.</span>
+                      </div>
+                    ) : (
+                      oauthGrants.map((grant) => (
+                        <div key={grant.id} className="app-settings-token-row">
+                          <Box minWidth="0">
+                            <Text weight="bold" as="div">
+                              {grant.client_name}
+                            </Text>
+                            <Text size="1" color="gray" as="div">
+                              {grant.scopes.join(", ")} ·{" "}
+                              {new URL(grant.redirect_uri).host}
+                            </Text>
+                            <Text size="1" color="gray" as="div">
+                              Authorized: {formatTokenDate(grant.created_at)} ·
+                              Last used: {formatTokenDate(grant.last_used_at)}
+                            </Text>
+                          </Box>
+                          <Button
+                            size="1"
+                            color="red"
+                            variant="soft"
+                            onClick={() => setRevokeGrantId(grant.id)}
                           >
                             Revoke
                           </Button>

@@ -2,6 +2,7 @@ pub mod ai;
 pub mod consolelog;
 pub mod d1;
 pub mod mcp;
+pub mod oauth;
 pub mod opts;
 pub mod route;
 pub mod telegram;
@@ -121,13 +122,37 @@ async fn get_opt(env: Env) -> Result<Arc<WorkerState>> {
 }
 
 #[event(fetch)]
-async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let path = req.path();
+    let origin_header = req.headers().get("Origin")?;
+
     if req.method() == Method::Options {
-        return Response::ok("");
+        if !oauth::is_cors_path(&path) && path != "/mcp" {
+            return Response::ok("");
+        }
+        let opt = get_opt(env).await?;
+        let cors = oauth::cors_headers(&path, origin_header.as_deref(), &opt.mcp_allowed_origins);
+        let status = if cors.is_empty() { 403 } else { 204 };
+        let mut response = Response::empty()?.with_status(status);
+        set_headers(&mut response, &cors)?;
+        return Ok(response);
     }
 
     let opt = get_opt(env.clone()).await?;
+    let cors = oauth::cors_headers(&path, origin_header.as_deref(), &opt.mcp_allowed_origins);
+    let mut response = handle(req, env, opt).await?;
+    set_headers(&mut response, &cors)?;
+    Ok(response)
+}
 
+fn set_headers(response: &mut Response, headers: &[(String, String)]) -> Result<()> {
+    for (name, value) in headers {
+        response.headers_mut().set(name, value)?;
+    }
+    Ok(())
+}
+
+async fn handle(mut req: Request, env: Env, opt: Arc<WorkerState>) -> Result<Response> {
     if MIGRATION_DONE
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_ok()
@@ -159,9 +184,15 @@ async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .or_else(|| headers.get("authorization").ok().flatten());
     let header_origin = headers.get("Origin").ok().flatten();
     let accept = headers.get("Accept").ok().flatten();
+    let content_type = headers.get("Content-Type").ok().flatten();
+    let cookie = headers.get("Cookie").ok().flatten();
     let protocol_version = headers.get("MCP-Protocol-Version").ok().flatten();
 
     let body = req.bytes().await?;
+
+    // Unlike `request_origin` this keeps a non-default port, so that the OAuth
+    // issuer also matches the real URL in local development.
+    let issuer = url.origin().ascii_serialization();
 
     if path == "/mcp" {
         return mcp::handle(
@@ -171,9 +202,31 @@ async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             accept.as_deref(),
             protocol_version.as_deref(),
             body,
+            &issuer,
             opt,
         )
         .await;
+    }
+
+    if oauth::handles(path) {
+        let config = oauth::Config {
+            issuer: &issuer,
+            auth_secret: &opt.auth_secret,
+            auth_username: &opt.auth_username,
+            auth_password: &opt.auth_password,
+        };
+        let request = oauth::Request {
+            method: &method,
+            path,
+            query: url.query().unwrap_or_default(),
+            content_type: content_type.as_deref(),
+            cookie: cookie.as_deref(),
+            body: &body,
+        };
+        let reply = oauth::handle(&opt.d1, &config, request).await;
+        let mut response = Response::from_bytes(reply.body)?.with_status(reply.status);
+        set_headers(&mut response, &reply.headers)?;
+        return Ok(response);
     }
 
     match opt
@@ -200,9 +253,7 @@ async fn main(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 }
             };
             r = r.with_status(resp.status);
-            for header in resp.headers {
-                r.headers_mut().set(&header.0, &header.1)?;
-            }
+            set_headers(&mut r, &resp.headers)?;
             Ok(r)
         }
         Err(e) => match e {
@@ -221,6 +272,10 @@ async fn cron(_: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             return;
         }
     };
+
+    if let Err(e) = oauth::cleanup(&opt.d1).await {
+        error!("OAuth cleanup failed: {}", e);
+    }
 
     if let Err(e) = send_random_word(opt).await {
         error!("Error: {}", e);

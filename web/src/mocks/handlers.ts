@@ -202,6 +202,24 @@ export const handlers = [
     return HttpResponse.json([]);
   }),
 
+  http.post("/mcp/oauth/grants/list", () => {
+    return HttpResponse.json([
+      {
+        id: "grant_mock",
+        client_id: "mcp_client_mock",
+        client_name: "Example MCP client",
+        redirect_uri: "https://client.example/callback",
+        scopes: ["dictionary:read", "dictionary:write"],
+        created_at: 1767225600,
+        last_used_at: null,
+      },
+    ]);
+  }),
+
+  http.post("/mcp/oauth/grants/revoke", () => {
+    return HttpResponse.json({});
+  }),
+
   http.post("/word/query", async ({ request }) => {
     type WordPayload = { word: string };
     const { word } = (await request.json()) as WordPayload;

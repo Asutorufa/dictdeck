@@ -39,4 +39,6 @@ sha2 = "0.11.0"
 url = { workspace = true }
 
 [dev-dependencies]
+# In-memory SQLite backend so tests run the real OAuth queries and migrations.
+d1-orm = { version = "0.1.2", features = ["sqlite"] }
 tokio = { workspace = true }

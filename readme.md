@@ -155,7 +155,31 @@ curl https://<workers-url>/tgbot/register
 
 ### MCP Dictionary Server
 
-The Worker exposes a Streamable HTTP MCP endpoint at `/mcp`. In the web **Settings** page, generate a token with `dictionary:read` and/or `dictionary:write` permission. The plaintext token is shown only once; send it as a Bearer token:
+The Worker exposes a Streamable HTTP MCP endpoint at `/mcp`, with two ways to authorize a client.
+
+#### OAuth 2.1
+
+Clients that support the [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) only need the URL:
+
+```text
+https://<workers-url>/mcp
+```
+
+For example, with Claude Code (then run `/mcp` to sign in):
+
+```shell
+claude mcp add --transport http dictdeck https://<workers-url>/mcp
+```
+
+The client discovers the built-in authorization server, registers itself, and opens a page where you sign in with `AUTH_USERNAME` / `AUTH_PASSWORD` and choose which permissions to grant. Both variables must be set; authorization is refused otherwise. Connected apps are listed in **Settings → General → Authorized apps**, where they can be revoked.
+
+- Only PKCE (`S256`) is supported. Redirect URIs must be `https://` or loopback, and must match the registered value exactly, including the port.
+- Access tokens last 1 hour; refresh tokens last 30 days and are rotated on every use.
+- Tokens are bound to the host they were issued on, so connect through one hostname consistently.
+
+#### Static tokens
+
+In the web **Settings** page, generate a token with `dictionary:read` and/or `dictionary:write` permission. The plaintext token is shown only once; send it as a Bearer token:
 
 ```shell
 curl https://<workers-url>/mcp \

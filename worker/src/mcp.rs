@@ -1,4 +1,5 @@
 use crate::d1::{McpToken, Queries, RawQuery, Word};
+use crate::oauth;
 use crate::opts::WorkerState;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
@@ -12,6 +13,7 @@ use worker::{Response, Result};
 pub const READ_SCOPE: &str = "dictionary:read";
 pub const WRITE_SCOPE: &str = "dictionary:write";
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", MCP_PROTOCOL_VERSION];
 
 #[derive(Debug, Deserialize)]
 pub struct CreateTokenRequest {
@@ -117,7 +119,7 @@ fn token_metadata(token: &McpToken) -> TokenMetadata {
     }
 }
 
-fn normalize_scopes(scopes: Vec<String>) -> std::result::Result<Vec<String>, String> {
+pub(crate) fn normalize_scopes(scopes: Vec<String>) -> std::result::Result<Vec<String>, String> {
     let mut normalized = scopes
         .into_iter()
         .map(|scope| scope.trim().to_string())
@@ -138,11 +140,11 @@ fn normalize_scopes(scopes: Vec<String>) -> std::result::Result<Vec<String>, Str
     Ok(normalized)
 }
 
-fn parse_scopes(scopes: &str) -> Vec<String> {
+pub(crate) fn parse_scopes(scopes: &str) -> Vec<String> {
     serde_json::from_str(scopes).unwrap_or_default()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     Utc::now().timestamp()
 }
 
@@ -152,21 +154,32 @@ fn generate_token() -> std::result::Result<String, getrandom::Error> {
     Ok(format!("mcp_{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
 }
 
-fn has_scope(token: &McpToken, required: &str) -> bool {
-    parse_scopes(&token.scopes)
-        .iter()
-        .any(|scope| scope == required)
+/// Scopes of the authenticated caller, from either a static or an OAuth token.
+struct Principal {
+    scopes: Vec<String>,
+}
+
+fn has_scope(principal: &Principal, required: &str) -> bool {
+    principal.scopes.iter().any(|scope| scope == required)
 }
 
 async fn authenticate(
     opt: &WorkerState,
     authorization: Option<&str>,
-) -> std::result::Result<McpToken, ()> {
+    issuer: &str,
+) -> std::result::Result<Principal, ()> {
     let token = bearer_token(authorization).ok_or(())?;
+    if oauth::is_access_token(token) {
+        let scopes = oauth::authenticate_access_token(&opt.d1, token, issuer)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        return Ok(Principal { scopes });
+    }
     let token_hash = hash_token(token);
     let found: Option<McpToken> = opt
         .d1
@@ -184,7 +197,9 @@ async fn authenticate(
         })
         .await
         .map_err(|_| ())?;
-    Ok(token)
+    Ok(Principal {
+        scopes: parse_scopes(&token.scopes),
+    })
 }
 
 fn bearer_token(authorization: Option<&str>) -> Option<&str> {
@@ -219,6 +234,7 @@ pub async fn handle(
     accept: Option<&str>,
     protocol_version: Option<&str>,
     body: Vec<u8>,
+    issuer: &str,
     opt: Arc<WorkerState>,
 ) -> Result<Response> {
     if let Some(origin) = origin
@@ -238,6 +254,20 @@ pub async fn handle(
         return json_response(405, json!({"error": "method not allowed"}));
     }
 
+    // Challenge before validating the request so that clients can start OAuth
+    // discovery from any unauthenticated probe.
+    let token = match authenticate(&opt, authorization, issuer).await {
+        Ok(token) => token,
+        Err(()) => {
+            let mut response = json_response(401, json!({"error": "invalid MCP token"}))?;
+            response.headers_mut().set(
+                "WWW-Authenticate",
+                &oauth::bearer_challenge(issuer, authorization.is_some()),
+            )?;
+            return Ok(response);
+        }
+    };
+
     let accept = accept.unwrap_or_default();
     if !accept.contains("application/json") || !accept.contains("text/event-stream") {
         return json_response(
@@ -247,20 +277,10 @@ pub async fn handle(
     }
 
     if let Some(version) = protocol_version
-        && version != "2025-03-26"
-        && version != MCP_PROTOCOL_VERSION
+        && !SUPPORTED_PROTOCOL_VERSIONS.contains(&version)
     {
         return json_response(400, json!({"error": "unsupported MCP protocol version"}));
     }
-
-    let token = match authenticate(&opt, authorization).await {
-        Ok(token) => token,
-        Err(()) => {
-            let mut response = json_response(401, json!({"error": "invalid MCP token"}))?;
-            response.headers_mut().set("WWW-Authenticate", "Bearer")?;
-            return Ok(response);
-        }
-    };
 
     let request: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
@@ -294,7 +314,7 @@ fn method_not_allowed() -> Result<Response> {
 
 async fn dispatch(
     opt: &WorkerState,
-    token: &McpToken,
+    token: &Principal,
     method: &str,
     params: Value,
 ) -> std::result::Result<Value, RpcError> {
@@ -316,7 +336,7 @@ fn initialize(params: Value) -> std::result::Result<Value, RpcError> {
         .get("protocolVersion")
         .and_then(Value::as_str)
         .unwrap_or(MCP_PROTOCOL_VERSION);
-    if requested != "2025-03-26" && requested != MCP_PROTOCOL_VERSION {
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
         return Err(RpcError {
             code: -32602,
             message: "unsupported MCP protocol version".to_string(),
@@ -476,7 +496,7 @@ struct ChangeSetArgs {
 
 async fn call_tool(
     opt: &WorkerState,
-    token: &McpToken,
+    token: &Principal,
     params: Value,
 ) -> std::result::Result<Value, RpcError> {
     let name = params.get("name").and_then(Value::as_str).ok_or(RpcError {
@@ -579,7 +599,7 @@ async fn call_tool(
     Ok(json!({"content": [{"type": "text", "text": result}], "isError": false}))
 }
 
-fn require_scope(token: &McpToken, scope: &str) -> std::result::Result<(), RpcError> {
+fn require_scope(token: &Principal, scope: &str) -> std::result::Result<(), RpcError> {
     if has_scope(token, scope) {
         Ok(())
     } else {
