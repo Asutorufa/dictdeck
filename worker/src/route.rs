@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     ai::{self, Translator},
     d1::{CodexOAuthState, Count, Error as D1Error, LlmProvider, Queries, Word, list_word_query},
-    mcp,
+    mcp, oauth,
     opts::WorkerState,
 };
 
@@ -618,6 +618,22 @@ impl UnifiedResponse {
     }
 }
 
+/// Constant-time check of the owner credentials. Always fails while either
+/// `AUTH_USERNAME` or `AUTH_PASSWORD` is unset.
+pub fn verify_credentials(
+    expected_username: &str,
+    expected_password: &str,
+    username: &str,
+    password: &str,
+) -> bool {
+    if expected_username.is_empty() || expected_password.is_empty() {
+        return false;
+    }
+    let username_match = username.as_bytes().ct_eq(expected_username.as_bytes());
+    let password_match = password.as_bytes().ct_eq(expected_password.as_bytes());
+    (username_match & password_match).into()
+}
+
 impl WorkerState {
     pub fn create_token(&self) -> Result<String, String> {
         let expiration = Utc::now()
@@ -660,10 +676,12 @@ impl WorkerState {
             return Err(("Authentication not configured".to_string(), 500));
         }
 
-        let username_match = req.username.as_bytes().ct_eq(self.auth_username.as_bytes());
-        let password_match = req.password.as_bytes().ct_eq(self.auth_password.as_bytes());
-
-        if (username_match & password_match).into() {
+        if verify_credentials(
+            &self.auth_username,
+            &self.auth_password,
+            &req.username,
+            &req.password,
+        ) {
             match self.create_token() {
                 Ok(token) => Ok(LoginResponse { token }),
                 Err(e) => Err((e, 500)),
@@ -697,7 +715,11 @@ impl WorkerState {
                     Err((msg, status)) => Ok(UnifiedResponse::error(status, msg)),
                 }
             }
-            "/mcp/tokens/list" | "/mcp/tokens/create" | "/mcp/tokens/revoke" => {
+            "/mcp/tokens/list"
+            | "/mcp/tokens/create"
+            | "/mcp/tokens/revoke"
+            | "/mcp/oauth/grants/list"
+            | "/mcp/oauth/grants/revoke" => {
                 if method != "POST" {
                     return Ok(UnifiedResponse::error(
                         405,
@@ -711,6 +733,8 @@ impl WorkerState {
                     "/mcp/tokens/list" => self.list_mcp_tokens().await,
                     "/mcp/tokens/create" => self.create_mcp_token(body).await,
                     "/mcp/tokens/revoke" => self.revoke_mcp_token(body).await,
+                    "/mcp/oauth/grants/list" => self.list_mcp_oauth_grants().await,
+                    "/mcp/oauth/grants/revoke" => self.revoke_mcp_oauth_grant(body).await,
                     _ => unreachable!(),
                 }?;
                 Ok(UnifiedResponse::json(response))
@@ -958,6 +982,22 @@ impl WorkerState {
         mcp::revoke_token(self, &request.id)
             .await
             .map_err(Error::Internal)?;
+        Ok(b"{}".to_vec())
+    }
+
+    pub async fn list_mcp_oauth_grants(&self) -> Result<Vec<u8>, Error> {
+        let grants = oauth::list_grants(&self.d1).await?;
+        Ok(serde_json::to_vec(&grants)?)
+    }
+
+    pub async fn revoke_mcp_oauth_grant(&self, body: Vec<u8>) -> Result<Vec<u8>, Error> {
+        #[derive(Deserialize)]
+        struct Request {
+            id: String,
+        }
+
+        let request = serde_json::from_slice::<Request>(&body)?;
+        oauth::revoke_grant(&self.d1, &request.id).await?;
         Ok(b"{}".to_vec())
     }
 

@@ -77,6 +77,83 @@ define_model!(
     }
 );
 
+define_model!(
+    McpOauthClient,
+    McpOauthClientField,
+    McpOauthClientUpdate {
+        client_id: String[pk],
+        client_name: String,
+        client_secret_hash: Option<String>,
+        redirect_uris: String,
+        token_endpoint_auth_method: String,
+        created_at: i64,
+        last_used_at: Option<i64>,
+    }
+);
+
+define_model!(
+    McpOauthCode,
+    McpOauthCodeField,
+    McpOauthCodeUpdate {
+        code_hash: String[pk],
+        grant_id: String,
+        client_id: String,
+        redirect_uri: String,
+        code_challenge: String,
+        scopes: String,
+        resource: String,
+        expires_at: i64,
+        used_at: Option<i64>,
+    }
+);
+
+define_model!(
+    McpOauthAccessToken,
+    McpOauthAccessTokenField,
+    McpOauthAccessTokenUpdate {
+        id: String[pk],
+        token_hash: String,
+        grant_id: String,
+        client_id: String,
+        scopes: String,
+        resource: String,
+        created_at: i64,
+        expires_at: i64,
+        revoked_at: Option<i64>,
+    }
+);
+
+define_model!(
+    McpOauthRefreshToken,
+    McpOauthRefreshTokenField,
+    McpOauthRefreshTokenUpdate {
+        id: String[pk],
+        token_hash: String,
+        grant_id: String,
+        client_id: String,
+        scopes: String,
+        resource: String,
+        created_at: i64,
+        expires_at: i64,
+        revoked_at: Option<i64>,
+        replaced_by: Option<String>,
+    }
+);
+
+define_model!(
+    McpOauthGrant,
+    McpOauthGrantField,
+    McpOauthGrantUpdate {
+        id: String[pk],
+        client_id: String,
+        client_name: String,
+        redirect_uri: String,
+        scopes: String,
+        created_at: i64,
+        last_used_at: Option<i64>,
+    }
+);
+
 define_sql!(
     Queries
 
@@ -175,6 +252,150 @@ define_sql!(
     FindMcpToken { token_hash: &'a str, now: i64 } => "SELECT * FROM mcp_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
     TouchMcpToken { now: i64, id: &'a str } => "UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?",
     RevokeMcpToken { id: &'a str } => "UPDATE mcp_tokens SET revoked_at = strftime('%s', 'now') WHERE id = ? AND revoked_at IS NULL",
+
+    InsertMcpOauthClient {
+        client_id: &'a str,
+        client_name: &'a str,
+        client_secret_hash: Option<&'a str>,
+        redirect_uris: &'a str,
+        token_endpoint_auth_method: &'a str,
+        created_at: i64
+    } => r#"
+        INSERT INTO mcp_oauth_clients
+            (client_id, client_name, client_secret_hash, redirect_uris,
+             token_endpoint_auth_method, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    "#,
+    GetMcpOauthClient { client_id: &'a str } => "SELECT * FROM mcp_oauth_clients WHERE client_id = ?",
+    TouchMcpOauthClient { now: i64, client_id: &'a str } =>
+        "UPDATE mcp_oauth_clients SET last_used_at = ? WHERE client_id = ?",
+    // Registration is unauthenticated, so clients the owner never approved are
+    // expired by age and capped by count.
+    PruneUnusedMcpOauthClients { before: i64, keep: i64 } => r#"
+        DELETE FROM mcp_oauth_clients
+        WHERE last_used_at IS NULL
+          AND (created_at < ?1 OR rowid NOT IN (
+              SELECT rowid FROM mcp_oauth_clients
+              WHERE last_used_at IS NULL
+              ORDER BY created_at DESC, rowid DESC
+              LIMIT ?2
+          ))
+    "#,
+    PruneStaleMcpOauthClients { before: i64 } => r#"
+        DELETE FROM mcp_oauth_clients
+        WHERE last_used_at < ?
+          AND client_id NOT IN (SELECT client_id FROM mcp_oauth_grants)
+    "#,
+
+    InsertMcpOauthGrant {
+        id: &'a str,
+        client_id: &'a str,
+        client_name: &'a str,
+        redirect_uri: &'a str,
+        scopes: &'a str,
+        created_at: i64
+    } => r#"
+        INSERT INTO mcp_oauth_grants (id, client_id, client_name, redirect_uri, scopes, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    "#,
+    // Only grants that can still be used: not revoked and holding a live token.
+    ListMcpOauthGrants { now: i64 } => r#"
+        SELECT id, client_id, client_name, redirect_uri, scopes, created_at, last_used_at
+        FROM mcp_oauth_grants g
+        WHERE g.revoked_at IS NULL AND (
+            EXISTS (SELECT 1 FROM mcp_oauth_refresh_tokens r
+                    WHERE r.grant_id = g.id AND r.revoked_at IS NULL AND r.expires_at > ?1)
+            OR EXISTS (SELECT 1 FROM mcp_oauth_access_tokens a
+                       WHERE a.grant_id = g.id AND a.revoked_at IS NULL AND a.expires_at > ?1)
+        )
+        ORDER BY created_at DESC
+    "#,
+    TouchMcpOauthGrant { now: i64, id: &'a str } =>
+        "UPDATE mcp_oauth_grants SET last_used_at = ? WHERE id = ?",
+    RevokeMcpOauthGrant { now: i64, id: &'a str } =>
+        "UPDATE mcp_oauth_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+    PruneMcpOauthGrants { before: i64 } => r#"
+        DELETE FROM mcp_oauth_grants
+        WHERE created_at < ?
+          AND id NOT IN (SELECT grant_id FROM mcp_oauth_codes)
+          AND id NOT IN (SELECT grant_id FROM mcp_oauth_access_tokens)
+          AND id NOT IN (SELECT grant_id FROM mcp_oauth_refresh_tokens)
+    "#,
+
+    InsertMcpOauthCode {
+        code_hash: &'a str,
+        grant_id: &'a str,
+        client_id: &'a str,
+        redirect_uri: &'a str,
+        code_challenge: &'a str,
+        scopes: &'a str,
+        resource: &'a str,
+        expires_at: i64
+    } => r#"
+        INSERT INTO mcp_oauth_codes
+            (code_hash, grant_id, client_id, redirect_uri, code_challenge, scopes, resource, expires_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    "#,
+    ConsumeMcpOauthCode { now: i64, code_hash: &'a str, client_id: &'a str } => r#"
+        UPDATE mcp_oauth_codes SET used_at = ?1
+        WHERE code_hash = ?2 AND client_id = ?3 AND used_at IS NULL
+        RETURNING *
+    "#,
+    GetMcpOauthCode { code_hash: &'a str, client_id: &'a str } =>
+        "SELECT * FROM mcp_oauth_codes WHERE code_hash = ? AND client_id = ?",
+    PruneMcpOauthCodes { before: i64 } => "DELETE FROM mcp_oauth_codes WHERE expires_at < ?",
+
+    InsertMcpOauthAccessToken {
+        id: &'a str,
+        token_hash: &'a str,
+        grant_id: &'a str,
+        client_id: &'a str,
+        scopes: &'a str,
+        resource: &'a str,
+        created_at: i64,
+        expires_at: i64
+    } => r#"
+        INSERT INTO mcp_oauth_access_tokens
+            (id, token_hash, grant_id, client_id, scopes, resource, created_at, expires_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    "#,
+    // The audience (resource) and the grant are checked as part of the lookup.
+    FindMcpOauthAccessToken { token_hash: &'a str, resource: &'a str, now: i64 } => r#"
+        SELECT t.* FROM mcp_oauth_access_tokens t
+        JOIN mcp_oauth_grants g ON g.id = t.grant_id AND g.revoked_at IS NULL
+        WHERE t.token_hash = ?1 AND t.resource = ?2
+          AND t.revoked_at IS NULL AND t.expires_at > ?3
+        LIMIT 1
+    "#,
+    RevokeMcpOauthAccessToken { now: i64, token_hash: &'a str, client_id: &'a str } =>
+        "UPDATE mcp_oauth_access_tokens SET revoked_at = ? WHERE token_hash = ? AND client_id = ? AND revoked_at IS NULL",
+    PruneMcpOauthAccessTokens { before: i64 } => "DELETE FROM mcp_oauth_access_tokens WHERE expires_at < ?",
+
+    InsertMcpOauthRefreshToken {
+        id: &'a str,
+        token_hash: &'a str,
+        grant_id: &'a str,
+        client_id: &'a str,
+        scopes: &'a str,
+        resource: &'a str,
+        created_at: i64,
+        expires_at: i64
+    } => r#"
+        INSERT INTO mcp_oauth_refresh_tokens
+            (id, token_hash, grant_id, client_id, scopes, resource, created_at, expires_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+    "#,
+    GetMcpOauthRefreshToken { token_hash: &'a str, client_id: &'a str } => r#"
+        SELECT t.* FROM mcp_oauth_refresh_tokens t
+        JOIN mcp_oauth_grants g ON g.id = t.grant_id AND g.revoked_at IS NULL
+        WHERE t.token_hash = ? AND t.client_id = ?
+    "#,
+    RotateMcpOauthRefreshToken { now: i64, replaced_by: &'a str, id: &'a str } => r#"
+        UPDATE mcp_oauth_refresh_tokens SET revoked_at = ?1, replaced_by = ?2
+        WHERE id = ?3 AND revoked_at IS NULL AND expires_at > ?1
+        RETURNING *
+    "#,
+    PruneMcpOauthRefreshTokens { before: i64 } => "DELETE FROM mcp_oauth_refresh_tokens WHERE expires_at < ?",
 
     ListConfigurations => "SELECT * FROM configurations",
     GetConfigurationByKey { key: &'a str } => "SELECT * FROM configurations WHERE key = ?",
@@ -353,6 +574,102 @@ pub fn migrations() -> Vec<Migration<SqlStatement>> {
                     r#"
             ALTER TABLE codex_oauth_states
                 ADD COLUMN device_interval_seconds INTEGER NOT NULL DEFAULT 5;
+            "#
+                    .to_string(),
+                ),
+            ],
+        ),
+        Migration::new(
+            9,
+            "add_mcp_oauth",
+            vec![
+                SqlStatement(
+                    r#"
+            CREATE TABLE IF NOT EXISTS mcp_oauth_clients (
+                "client_id" TEXT PRIMARY KEY,
+                "client_name" TEXT NOT NULL,
+                "client_secret_hash" TEXT,
+                "redirect_uris" TEXT NOT NULL,
+                "token_endpoint_auth_method" TEXT NOT NULL,
+                "created_at" INTEGER NOT NULL,
+                "last_used_at" INTEGER
+            );
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE TABLE IF NOT EXISTS mcp_oauth_grants (
+                "id" TEXT PRIMARY KEY,
+                "client_id" TEXT NOT NULL,
+                "client_name" TEXT NOT NULL,
+                "redirect_uri" TEXT NOT NULL,
+                "scopes" TEXT NOT NULL,
+                "created_at" INTEGER NOT NULL,
+                "last_used_at" INTEGER,
+                "revoked_at" INTEGER
+            );
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE TABLE IF NOT EXISTS mcp_oauth_codes (
+                "code_hash" TEXT PRIMARY KEY,
+                "grant_id" TEXT NOT NULL,
+                "client_id" TEXT NOT NULL,
+                "redirect_uri" TEXT NOT NULL,
+                "code_challenge" TEXT NOT NULL,
+                "scopes" TEXT NOT NULL,
+                "resource" TEXT NOT NULL,
+                "expires_at" INTEGER NOT NULL,
+                "used_at" INTEGER
+            );
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE TABLE IF NOT EXISTS mcp_oauth_access_tokens (
+                "id" TEXT PRIMARY KEY,
+                "token_hash" TEXT NOT NULL UNIQUE,
+                "grant_id" TEXT NOT NULL,
+                "client_id" TEXT NOT NULL,
+                "scopes" TEXT NOT NULL,
+                "resource" TEXT NOT NULL,
+                "created_at" INTEGER NOT NULL,
+                "expires_at" INTEGER NOT NULL,
+                "revoked_at" INTEGER
+            );
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE INDEX IF NOT EXISTS idx_mcp_oauth_access_tokens_grant ON mcp_oauth_access_tokens(grant_id);
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE TABLE IF NOT EXISTS mcp_oauth_refresh_tokens (
+                "id" TEXT PRIMARY KEY,
+                "token_hash" TEXT NOT NULL UNIQUE,
+                "grant_id" TEXT NOT NULL,
+                "client_id" TEXT NOT NULL,
+                "scopes" TEXT NOT NULL,
+                "resource" TEXT NOT NULL,
+                "created_at" INTEGER NOT NULL,
+                "expires_at" INTEGER NOT NULL,
+                "revoked_at" INTEGER,
+                "replaced_by" TEXT
+            );
+            "#
+                    .to_string(),
+                ),
+                SqlStatement(
+                    r#"
+            CREATE INDEX IF NOT EXISTS idx_mcp_oauth_refresh_tokens_grant ON mcp_oauth_refresh_tokens(grant_id);
             "#
                     .to_string(),
                 ),
