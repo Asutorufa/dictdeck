@@ -173,7 +173,7 @@ define_sql!(
     } => "INSERT INTO mcp_tokens (id, name, token_hash, scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
     ListMcpTokens => "SELECT * FROM mcp_tokens ORDER BY created_at DESC",
     FindMcpToken { token_hash: &'a str, now: i64 } => "SELECT * FROM mcp_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
-    TouchMcpToken { id: &'a str, now: i64 } => "UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?",
+    TouchMcpToken { now: i64, id: &'a str } => "UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?",
     RevokeMcpToken { id: &'a str } => "UPDATE mcp_tokens SET revoked_at = strftime('%s', 'now') WHERE id = ? AND revoked_at IS NULL",
 
     ListConfigurations => "SELECT * FROM configurations",
@@ -420,4 +420,24 @@ pub async fn random_word(db: &impl DatabaseExecutor) -> Result<Word, Box<dyn std
         .await?;
 
     Ok(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_mcp_token_binds_timestamp_before_id() {
+        let (sql, params) = Queries::TouchMcpToken {
+            now: 42,
+            id: "mcp_1",
+        }
+        .build()
+        .unwrap();
+        assert!(sql.contains("last_used_at = ? WHERE id = ?"));
+        assert!(matches!(
+            params.as_slice(),
+            [DatabaseValue::Int(42), DatabaseValue::Text(id)] if id == "mcp_1"
+        ));
+    }
 }
